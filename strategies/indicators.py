@@ -1,5 +1,17 @@
 """
-strategies/indicators.py — WFA 전략별 복합 진입 조건 함수 (v6.2)
+strategies/indicators.py — WFA 전략별 복합 진입 조건 함수 (v6.2.1)
+
+[v6.2.1] 지표 로직 버그 일괄 수정 (2026-03-23)
+  - XRP 전략 19개 함수 런타임 에러 수정:
+    · _stoch_k() 튜플 언패킹 (7개 함수) — (curr, prev) 반환값 처리
+    · _macd() 3-값 언패킹 (3개 함수) — (macd, signal, histogram)
+    · _stddev() 3-값 언패킹 (2개 함수) — (current, ema, is_expanding)
+    · _donchian() 3-값 언패킹 (2개 함수) — (lower, mid, upper)
+    · _ema() 인자 수정 (7개 함수) — _ema(df, period) 시그니처 준수
+    · _ichimoku() 인자 수정 (2개 함수) — _ichimoku(df) 시그니처 준수
+    · _obv() 인자 수정 (2개 함수) — _obv(df) 시그니처 준수
+    · _ad() 인자 수정 (2개 함수) — _ad(df) 시그니처 준수
+  - 전체 126개 엔트리 함수 런타임 검증 통과
 
 [v6.2] XRPUSDT 4시간봉 WFA 전략 진입 함수 10개 추가
   - XRPUSDT_4h_WFA_Report.docx 기반
@@ -676,7 +688,7 @@ def entry_long_sma_psar_adx_inv(df: pd.DataFrame) -> bool:
         return False
     if sma10 <= sma20:
         return False
-    if psar_dir != "up":
+    if psar_dir != "long":
         return False
     if adx > 25:
         return False
@@ -691,19 +703,14 @@ def entry_long_psar_ichimoku_atr_sig(df: pd.DataFrame) -> bool:
     """
     psar_dir = _psar(df)
     tenkan, kijun = _ichimoku(df)
-    atr_val = _atr(df)
-    if psar_dir is None or tenkan is None or kijun is None or atr_val is None:
+    atr_val, atr_sma_val = _atr(df)
+    if psar_dir is None or tenkan is None or kijun is None:
         return False
-    if psar_dir != "up":
+    if atr_val is None or atr_sma_val is None:
+        return False
+    if psar_dir != "long":
         return False
     if tenkan <= kijun:
-        return False
-    # ATR > ATR_SMA 필터
-    atr_series = ta.atr(df["high"], df["low"], df["close"], length=14)
-    if atr_series is None or len(atr_series) < 20:
-        return False
-    atr_sma_val = atr_series.rolling(20).mean().iloc[-1]
-    if pd.isna(atr_sma_val):
         return False
     if atr_val <= atr_sma_val:
         return False
@@ -725,7 +732,7 @@ def entry_long_ema_psar_ad(df: pd.DataFrame) -> bool:
         return False
     if ema12 <= ema26:
         return False
-    if psar_dir != "up":
+    if psar_dir != "long":
         return False
     if ad_val <= ad_sma:
         return False
@@ -776,10 +783,10 @@ def entry_short_adx_keltner_ad(df: pd.DataFrame) -> bool:
     [S] Close>KC_hi(20,2) AND AD<AD_SMA(20)
     [F] ADX(14)>25
     """
-    kc_upper, kc_lower = _keltner(df)
+    kc_lower, kc_mid, kc_upper = _keltner(df)
     ad_val, ad_sma = _ad(df)
     adx = _adx_value(df)
-    close = df["close"].iloc[-1]
+    close = float(df["close"].iloc[-1])
     if kc_upper is None or ad_val is None or ad_sma is None or adx is None:
         return False
     if close <= kc_upper:
@@ -2767,7 +2774,7 @@ def entry_short_eth4h_psar_adx_inv(df: pd.DataFrame) -> bool:
     필터: ADX(14)≤25
     """
     psar_dir = _psar(df)
-    if psar_dir != "down":
+    if psar_dir != "short":
         return False
 
     adx = _adx_value(df, 14)
@@ -2784,7 +2791,7 @@ def entry_short_eth4h_psar_adx_inv_atr_inv(df: pd.DataFrame) -> bool:
     필터: ADX(14)≤25 AND ATR(14)≤ATR_SMA
     """
     psar_dir = _psar(df)
-    if psar_dir != "down":
+    if psar_dir != "short":
         return False
 
     adx = _adx_value(df, 14)
@@ -2833,8 +2840,8 @@ def entry_long_xrp5m_stoch_obv_mfi(df: pd.DataFrame) -> bool:
     XRP 5m LONG #2: 3_STOCH_OBV_MFI (Score 21.97, surv=6)
     진입: %K(14)<20 상향돌파 AND OBV>OBV_SMA(20) AND MFI(14)<20
     """
-    stoch_k = _stoch_k(df, 14)
-    if stoch_k is None or stoch_k >= 20:
+    stoch_k_curr, _ = _stoch_k(df, 14)
+    if stoch_k_curr is None or stoch_k_curr >= 20:
         return False
 
     obv_val, obv_sma_val = _obv(df)
@@ -2870,7 +2877,7 @@ def entry_long_xrp5m_sma_ema_psar(df: pd.DataFrame) -> bool:
         return False
 
     psar_dir = _psar(df)
-    if psar_dir != "up":
+    if psar_dir != "long":
         return False
 
     return True
@@ -2917,7 +2924,7 @@ def entry_long_xrp5m_sma_donchian_stddev(df: pd.DataFrame) -> bool:
     if sma10 <= sma20:
         return False
 
-    dc_hi, _ = _donchian(df, 20)
+    _, _, dc_hi = _donchian(df, 20)
     if dc_hi is None:
         return False
     close = float(df["close"].iloc[-1])
@@ -3075,7 +3082,7 @@ def entry_long_xrp15m_stoch_aroon(df: pd.DataFrame) -> bool:
     XRP 15m LONG #1: 2_STOCH_AROON (Score 27.36, surv=9)
     진입: %K(14)<20 AND AroonUp(25)>70
     """
-    k_val = _stoch_k(df, 14)
+    k_val, _ = _stoch_k(df, 14)
     if k_val is None or k_val >= 20:
         return False
 
@@ -3091,7 +3098,7 @@ def entry_long_xrp15m_stoch_willr_aroon(df: pd.DataFrame) -> bool:
     XRP 15m LONG #2: 3_STOCH_WILLR_AROON (Score 27.36, surv=9)
     진입: %K(14)<20 AND WR(14)<-80 AND AroonUp(25)>70
     """
-    k_val = _stoch_k(df, 14)
+    k_val, _ = _stoch_k(df, 14)
     if k_val is None or k_val >= 20:
         return False
 
@@ -3112,7 +3119,7 @@ def entry_long_xrp15m_stoch_aroon_atr_inv(df: pd.DataFrame) -> bool:
     진입: %K(14)<20 AND AroonUp(25)>70
     필터: ATR(14)≤ATR_SMA (저변동성)
     """
-    k_val = _stoch_k(df, 14)
+    k_val, _ = _stoch_k(df, 14)
     if k_val is None or k_val >= 20:
         return False
 
@@ -3135,7 +3142,7 @@ def entry_long_xrp15m_macd_aroon_donchian(df: pd.DataFrame) -> bool:
     XRP 15m LONG #4: 3_MACD_AROON_DONCHIAN (Score 24.19, surv=7)
     진입: MACD>Signal AND AroonUp(25)>70 AND Close>DC_hi(20)
     """
-    macd_val, signal_val = _macd(df, 12, 26, 9)
+    macd_val, signal_val, _ = _macd(df, 12, 26, 9)
     if macd_val is None or signal_val is None or macd_val <= signal_val:
         return False
 
@@ -3143,7 +3150,7 @@ def entry_long_xrp15m_macd_aroon_donchian(df: pd.DataFrame) -> bool:
     if aroon_up is None or aroon_up <= 70:
         return False
 
-    dc_hi, _ = _donchian(df, 20)
+    _, _, dc_hi = _donchian(df, 20)
     if dc_hi is None:
         return False
     close = float(df["close"].iloc[-1])
@@ -3221,10 +3228,10 @@ def entry_short_xrp15m_sma_ema_stddev(df: pd.DataFrame) -> bool:
         return False
 
     # STDDEV 확대 + Close < SMA(20)
-    std_expanding, close_vs_sma = _stddev(df, 20)
-    if std_expanding is None:
+    _, _, is_expanding = _stddev(df, 20)
+    if is_expanding is None:
         return False
-    if not std_expanding:
+    if not is_expanding:
         return False
     close = float(df["close"].iloc[-1])
     sma20_val = _sma(df, "close", 20)
@@ -3240,7 +3247,7 @@ def entry_short_xrp15m_stoch_cmf_adx_inv(df: pd.DataFrame) -> bool:
     진입: %K(14)>80 AND CMF(20)<-0.1
     필터: ADX(14)≤25 (횡보)
     """
-    k_val = _stoch_k(df, 14)
+    k_val, _ = _stoch_k(df, 14)
     if k_val is None or k_val <= 80:
         return False
 
@@ -3345,7 +3352,7 @@ def entry_long_xrp1h_stoch_willr_atr_sig(df: pd.DataFrame) -> bool:
     진입: %K(14)<20 AND WR(14)<-80
     필터: ATR(14)>ATR_SMA (변동성 확대)
     """
-    k_val = _stoch_k(df, 14)
+    k_val, _ = _stoch_k(df, 14)
     if k_val is None or k_val >= 20:
         return False
 
@@ -3366,7 +3373,7 @@ def entry_long_xrp1h_stoch_atr_sig(df: pd.DataFrame) -> bool:
     진입: %K(14)<20
     필터: ATR(14)>ATR_SMA (변동성 확대)
     """
-    k_val = _stoch_k(df, 14)
+    k_val, _ = _stoch_k(df, 14)
     if k_val is None or k_val >= 20:
         return False
 
@@ -3427,7 +3434,7 @@ def entry_short_xrp1h_macd_adx_aroon(df: pd.DataFrame) -> bool:
     진입: MACD<Signal AND AroonDn(25)>70
     필터: ADX(14)>25 (추세 장세)
     """
-    macd_val, signal_val = _macd(df, 12, 26, 9)
+    macd_val, signal_val, _ = _macd(df, 12, 26, 9)
     if macd_val is None or signal_val is None or macd_val >= signal_val:
         return False
 
@@ -3519,12 +3526,12 @@ def entry_short_xrp1h_macd_stddev_atr_inv(df: pd.DataFrame) -> bool:
     진입: MACD<Signal AND STD↑&Close<SMA(20)
     필터: ATR(14)≤ATR_SMA (저변동성)
     """
-    macd_val, signal_val = _macd(df, 12, 26, 9)
+    macd_val, signal_val, _ = _macd(df, 12, 26, 9)
     if macd_val is None or signal_val is None or macd_val >= signal_val:
         return False
 
-    std_expanding, _ = _stddev(df, 20)
-    if std_expanding is None or not std_expanding:
+    _, _, is_expanding = _stddev(df, 20)
+    if is_expanding is None or not is_expanding:
         return False
     close = float(df["close"].iloc[-1])
     sma20_val = _sma(df, "close", 20)
@@ -3548,7 +3555,7 @@ def entry_long_xrp4h_atr_sig_keltner_volume(df: pd.DataFrame) -> bool:
     진입: Close<KC_lo(20,2)
     필터: ATR(14)>ATR_SMA & Volume>SMA(20)×1.5
     """
-    kc_upper, kc_lower = _keltner(df, 20, 2.0)
+    kc_lower, kc_mid, kc_upper = _keltner(df, 20, 2.0)
     if kc_lower is None:
         return False
     close = float(df["close"].iloc[-1])
@@ -3572,16 +3579,16 @@ def entry_long_xrp4h_ema_obv_ad(df: pd.DataFrame) -> bool:
     XRP 4h LONG #2: 3_EMA_OBV_AD (Score 25.71, surv=7)
     진입: EMA12>EMA26 & OBV>OBV_SMA(20) & AD>AD_SMA(20)
     """
-    ema12 = _ema(df, "close", 12)
-    ema26 = _ema(df, "close", 26)
+    ema12 = _ema(df, 12)
+    ema26 = _ema(df, 26)
     if ema12 is None or ema26 is None or ema12 <= ema26:
         return False
 
-    obv_val, obv_sma_val = _obv(df, 20)
+    obv_val, obv_sma_val = _obv(df)
     if obv_val is None or obv_sma_val is None or obv_val <= obv_sma_val:
         return False
 
-    ad_val, ad_sma_val = _ad(df, 20)
+    ad_val, ad_sma_val = _ad(df)
     if ad_val is None or ad_sma_val is None or ad_val <= ad_sma_val:
         return False
 
@@ -3594,7 +3601,7 @@ def entry_long_xrp4h_ichimoku_vwap_adx_inv(df: pd.DataFrame) -> bool:
     진입: Tenkan>Kijun & Close>VWAP(20)
     필터: ADX(14)≤25
     """
-    tenkan, kijun = _ichimoku(df, 9, 26)
+    tenkan, kijun = _ichimoku(df)
     if tenkan is None or kijun is None or tenkan <= kijun:
         return False
 
@@ -3615,7 +3622,7 @@ def entry_long_xrp4h_ichimoku_vwap_ad(df: pd.DataFrame) -> bool:
     XRP 4h LONG #4: 3_ICHIMOKU_VWAP_AD (Score 23.73, surv=6)
     진입: Tenkan>Kijun & Close>VWAP(20) & AD>AD_SMA(20)
     """
-    tenkan, kijun = _ichimoku(df, 9, 26)
+    tenkan, kijun = _ichimoku(df)
     if tenkan is None or kijun is None or tenkan <= kijun:
         return False
 
@@ -3624,7 +3631,7 @@ def entry_long_xrp4h_ichimoku_vwap_ad(df: pd.DataFrame) -> bool:
     if vwap is None or close <= vwap:
         return False
 
-    ad_val, ad_sma_val = _ad(df, 20)
+    ad_val, ad_sma_val = _ad(df)
     if ad_val is None or ad_sma_val is None or ad_val <= ad_sma_val:
         return False
 
@@ -3637,8 +3644,8 @@ def entry_long_xrp4h_ema_mom_vol_inv(df: pd.DataFrame) -> bool:
     진입: EMA12>EMA26 & MOM(10)>0
     필터: Volume≤SMA(20)×1.5
     """
-    ema12 = _ema(df, "close", 12)
-    ema26 = _ema(df, "close", 26)
+    ema12 = _ema(df, 12)
+    ema26 = _ema(df, 26)
     if ema12 is None or ema26 is None or ema12 <= ema26:
         return False
 
@@ -3685,7 +3692,7 @@ def entry_short_xrp4h_obv_aroon_ema_stack(df: pd.DataFrame) -> bool:
     XRP 4h SHORT #2: 3_OBV_AROON_EMA_STACK (Score 26.35, surv=5)
     진입: OBV<OBV_SMA(20) & AroonDn(25)>70 & EMA5<EMA26<EMA50
     """
-    obv_val, obv_sma_val = _obv(df, 20)
+    obv_val, obv_sma_val = _obv(df)
     if obv_val is None or obv_sma_val is None or obv_val >= obv_sma_val:
         return False
 
@@ -3693,9 +3700,9 @@ def entry_short_xrp4h_obv_aroon_ema_stack(df: pd.DataFrame) -> bool:
     if aroon_dn is None or aroon_dn <= 70:
         return False
 
-    ema5 = _ema(df, "close", 5)
-    ema26 = _ema(df, "close", 26)
-    ema50 = _ema(df, "close", 50)
+    ema5 = _ema(df, 5)
+    ema26 = _ema(df, 26)
+    ema50 = _ema(df, 50)
     if ema5 is None or ema26 is None or ema50 is None:
         return False
     if not (ema5 < ema26 < ema50):
@@ -3714,9 +3721,9 @@ def entry_short_xrp4h_mom_ema_stack_atr_inv(df: pd.DataFrame) -> bool:
     if mom_val is None or mom_val >= 0:
         return False
 
-    ema5 = _ema(df, "close", 5)
-    ema26 = _ema(df, "close", 26)
-    ema50 = _ema(df, "close", 50)
+    ema5 = _ema(df, 5)
+    ema26 = _ema(df, 26)
+    ema50 = _ema(df, 50)
     if ema5 is None or ema26 is None or ema50 is None:
         return False
     if not (ema5 < ema26 < ema50):
@@ -3742,9 +3749,9 @@ def entry_short_xrp4h_mom_roc_ema_stack(df: pd.DataFrame) -> bool:
     if roc_val is None or roc_val >= 0:
         return False
 
-    ema5 = _ema(df, "close", 5)
-    ema26 = _ema(df, "close", 26)
-    ema50 = _ema(df, "close", 50)
+    ema5 = _ema(df, 5)
+    ema26 = _ema(df, 26)
+    ema50 = _ema(df, 50)
     if ema5 is None or ema26 is None or ema50 is None:
         return False
     if not (ema5 < ema26 < ema50):
@@ -3762,9 +3769,9 @@ def entry_short_xrp4h_mom_ema_stack(df: pd.DataFrame) -> bool:
     if mom_val is None or mom_val >= 0:
         return False
 
-    ema5 = _ema(df, "close", 5)
-    ema26 = _ema(df, "close", 26)
-    ema50 = _ema(df, "close", 50)
+    ema5 = _ema(df, 5)
+    ema26 = _ema(df, 26)
+    ema50 = _ema(df, 50)
     if ema5 is None or ema26 is None or ema50 is None:
         return False
     if not (ema5 < ema26 < ema50):
