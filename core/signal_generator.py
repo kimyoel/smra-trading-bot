@@ -1,15 +1,15 @@
 """
-core/signal_generator.py — 전략별 entry_fn → 크로스 감지 → 신호 생성 (v5.5)
+core/signal_generator.py — 전략별 entry_fn → 크로스 감지 → 신호 생성 (v7.0)
+
+[v7.0] 5분봉 + 15분봉 전략 전면 제거 — 1시간/4시간봉만 운용
+  - 최소 타임프레임: 1시간봉
+  - 캔들 경계 체크: 1h=매 정시, 4h=4시간 정시
+  - 총 60개 전략 (BTC 20 + ETH 20 + XRP 20)
+  - 5m/15m 관련 로직 완전 제거
 
 [v5.5] ETHUSDT 5분봉 WFA 전략 추가
-  - BTC 5m/15m/1h/4h + ETH 5m 다심볼 혼합 운용
-  - pre-fetch: BTC/USDT 4종 + ETH/USDT 5m 캐시 워밍
-  - 총 50개 전략 (BTC 40개 + ETH 10개)
-
 [v5.4] 4시간봉 전략 추가 지원
-
 [v5.3] 1시간봉 전략 추가 지원
-[v5.2] 5분봉 전략 추가 지원
 [v5.0] WFA 전략 entry_fn 아키텍처로 전면 교체
 """
 
@@ -70,46 +70,41 @@ def _check_cross(entry_fn, df_full: pd.DataFrame) -> bool:
         return False  # 유지 중 → 무시
 
 
-# ── [v5.3] 타임프레임별 봉 마감 체크 ──────────────────────────
-# 5m 루프 기준: 5m=매 루프, 15m=3번째 루프(15분 정각), 1h=12번째 루프(정시)
-_TF_SECONDS = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400}
+# ── [v7.0] 타임프레임별 봉 마감 체크 ──────────────────────────
+# 1h 루프 기준: 1h=매 루프(정시), 4h=4시간 정시
+# 5m/15m 제거됨 — 최소 타임프레임은 1시간
+_TF_SECONDS = {"1h": 3600, "4h": 14400}
 
 
 def _is_candle_boundary(timeframe: str, utc_now: datetime | None = None) -> bool:
     """
-    [v5.3] 현재 UTC 시각이 해당 타임프레임의 봉 마감 직후인지 판단.
-    5분봉 루프 기준:
-      5m  → 항상 True (매 루프)
-      15m → minute이 0, 15, 30, 45일 때만 True
-      1h  → minute == 0 (정시, 12번째 루프마다)
+    [v7.0] 현재 UTC 시각이 해당 타임프레임의 봉 마감 직후인지 판단.
+    1h 루프 기준:
+      1h  → 항상 True (매 루프 = 매 정시)
       4h  → hour % 4 == 0 and minute == 0
     """
     if utc_now is None:
         utc_now = datetime.now(timezone.utc)
 
-    minute = utc_now.minute
     hour   = utc_now.hour
 
-    if timeframe == "5m":
-        return True
-    elif timeframe == "15m":
-        return minute % 15 == 0
-    elif timeframe == "1h":
-        return minute == 0
+    if timeframe == "1h":
+        return True  # 1h 루프이므로 항상 True
     elif timeframe == "4h":
-        return hour % 4 == 0 and minute == 0
+        return hour % 4 == 0
     else:
         return True
 
 
 def generate_all_signals() -> list[dict]:
     """
-    config.ALL_STRATEGIES에 등록된 전략만 감시/매매. (v5.5)
+    config.ALL_STRATEGIES에 등록된 전략만 감시/매매. (v7.0)
 
-    [v5.5 변경점]
-      - BTC 5m+15m+1h+4h + ETH 5m 다심볼 혼합 운용
-      - 심볼별 독립 진입 가능 (BTC↔ETH 충돌 없음)
-      - pre-fetch: BTC/USDT 4종 + ETH/USDT 5m 캐시 워밍
+    [v7.0 변경점]
+      - 1h/4h 전략만 운용 (5m/15m 제거)
+      - 60개 전략 (BTC 20 + ETH 20 + XRP 20)
+      - 심볼별 독립 진입 가능 (BTC↔ETH↔XRP 충돌 없음)
+      - pre-fetch: 유니크 심볼/타임프레임 조합 캐시 워밍
     """
     signals = []
     utc_now = datetime.now(timezone.utc)
