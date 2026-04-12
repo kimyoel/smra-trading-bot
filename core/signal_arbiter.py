@@ -1,22 +1,24 @@
 """
-core/signal_arbiter.py — 필터링 + 타임프레임×Score 정렬 + 충돌 해소 (v6.0.1 Hedge Mode)
+core/signal_arbiter.py — 필터링 + 타임프레임×Score 정렬 + 충돌 해소 (v7.0.1 Hedge Mode)
 
-[v6.0.1] 방향별 15% 자본배분 적용
-  - CAPITAL_ALLOCATION 키: (symbol, direction) 튜플 형식으로 변경
-  - LONG 15% + SHORT 15% = 심볼당 최대 30% (기존 60% 과다 노출 방지)
+[v7.0.1] 심볼당 30% 단순 자본배분
+  - 1h/4h 전용 운용 → 양방향 동시 진입 확률 극히 낮음
+  - CAPITAL_ALLOCATION 키: 심볼 문자열 ("BTC/USDT" 등)
+  - 심볼당 30% × 3개 = 90%, 여유 10%
 
 [v6.0] 헤지 모드 충돌 해소 전면 전환
   - 동일 심볼에 LONG + SHORT 동시 진입 허용
-  - 충돌 해소 키: symbol → (symbol, direction) 복합 키
+  - 충돌 해소 키: (symbol, direction) 복합 키
   - 동일 심볼 + 동일 방향 복수 신호 → 가장 큰 TF의 최고 Score 1개만
   - 동일 심볼 + 반대 방향은 독립 실행 (LONG 1 + SHORT 1)
   - 포지션 중복 필터: open_positions 키가 "symbol:LONG"/"symbol:SHORT"
 
 [v5.3] 타임프레임 우선순위 기반 충돌 해소
-  - 1차 기준: 큰 타임프레임 우선 (1h > 15m > 5m)
+  - 1차 기준: 큰 타임프레임 우선 (4h > 1h)
   - 2차 기준: 동일 타임프레임 내 WFA Score 내림차순
 
 변경사항:
+  v7.0.1: 심볼당 30% 단순 자본배분 (1h/4h 전용 전환에 따른 단순화)
   v6.0.1: 방향별 15% 자본배분 (CAPITAL_ALLOCATION 키 변경)
   v6.0: Hedge Mode — (symbol, direction) 단위 충돌 해소
   v5.3: Score → 타임프레임 1차 + Score 2차, 큰 봉 우선
@@ -34,8 +36,6 @@ logger = get_logger("signal_arbiter")
 TF_PRIORITY = {
     "4h": 400,
     "1h": 300,
-    "15m": 200,
-    "5m": 100,
 }
 
 # ── 수수료 상수 ────────────────────────────────────────────────────
@@ -167,8 +167,8 @@ def arbitrate(signals: list, balance: float, open_positions: dict) -> list:
             logger.info(f"[ARBITER] SKIP-POS | {strategy_id} — {pos_key} 포지션 보유 중")
             continue
 
-        # ── 필터 2: 최소 명목가치 (v6.0.1: 방향별 자본배분) ───
-        alloc    = CAPITAL_ALLOCATION.get((symbol, direction), 0)
+        # ── 필터 2: 최소 명목가치 (v7.0.1: 심볼당 30% 자본배분) ──
+        alloc    = CAPITAL_ALLOCATION.get(symbol, 0)
         margin   = balance * alloc
         notional = margin * leverage
         min_not  = MIN_NOTIONAL.get(symbol, 100)
