@@ -1,5 +1,13 @@
 """
-main.py — SMRA Bot 메인 루프 (v6.3.5 — TP/SL 청산 후 잔여 주문 미취소 버그 수정)
+main.py — SMRA Bot 메인 루프 (v7.0 — 5m/15m 제거, 1h/4h 전용)
+
+v7.0:
+  [BREAKING] 5분봉 + 15분봉 전략 전면 제거
+    → 기존 120개 → 60개 전략 (BTC 20 + ETH 20 + XRP 20)
+    → 최소 타임프레임: 1시간봉
+    → 메인 루프: 1시간 캔들 동기화 (CANDLE_TF_SEC = 3600)
+    → TF_BAR_HOURS: 5m/15m 항목 제거
+    → 하루 24회 루프 (기존 96~288회)
 
 v6.3.5:
   [FIX] TP/SL 자연 청산 감지 시 잔여 Algo Order 미취소 버그 수정
@@ -97,13 +105,15 @@ from utils.notifier import notify_entry, notify_close, notify_error, notify_circ
 
 logger = get_logger("main")
 
-# [v2.14] 타임프레임별 1봉당 시간 (강제청산 계산용)
+# [v7.0] 타임프레임별 1봉당 시간 (강제청산 계산용)
 # max_hold_bars × TF_BAR_HOURS[tf] = 최대 보유 시간(h)
-TF_BAR_HOURS = {"5m": 1/12, "15m": 0.25, "1h": 1.0, "4h": 4.0}
+# 5m/15m 제거 — 1h/4h만 운용
+TF_BAR_HOURS = {"1h": 1.0, "4h": 4.0}
 
-# [v5.2] 봉 마감 동기화 설정 — 5분봉 기준
-CANDLE_TF_SEC = 5 * 60   # 기준: 5분봉 (300초)
-CANDLE_OFFSET = 3         # 봉 마감 후 3초 뒤 실행
+# [v7.0] 봉 마감 동기화 설정 — 1시간봉 기준
+# 5m/15m 제거로 최소 TF가 1h → 1시간 캔들 기준 동기화
+CANDLE_TF_SEC = 60 * 60   # 기준: 1시간봉 (3600초)
+CANDLE_OFFSET = 3          # 봉 마감 후 3초 뒤 실행
 
 # [v2.12] 루프 간 포지션 상태 추적 (청산 감지용)
 # [v6.3] 키: "symbol:LONG" / "symbol:SHORT" 복합 키
@@ -117,21 +127,21 @@ _notified_entries: set = set()
 
 def wait_for_candle_close() -> None:
     """
-    [v5.2] 다음 5분봉 마감 후 CANDLE_OFFSET초에 맞춰 sleep.
+    [v7.0] 다음 1시간봉 마감 후 CANDLE_OFFSET초에 맞춰 sleep.
     """
     now = time.time()
     next_close = (int(now / CANDLE_TF_SEC) + 1) * CANDLE_TF_SEC
     sleep_sec  = next_close + CANDLE_OFFSET - now
     wake_utc   = datetime.fromtimestamp(next_close + CANDLE_OFFSET, tz=timezone.utc)
     logger.info(
-        f"[LOOP] ⏱ 다음 5분봉 마감 대기: {sleep_sec:.1f}초 "
+        f"[LOOP] ⏱ 다음 1시간봉 마감 대기: {sleep_sec:.1f}초 "
         f"(기상 시각 {wake_utc.strftime('%H:%M:%S')} UTC)"
     )
     time.sleep(max(0, sleep_sec))
 
 
 def _current_candle_id() -> int:
-    """현재 5분봉 ID (Unix timestamp를 300으로 나눈 정수)"""
+    """현재 1시간봉 ID (Unix timestamp를 3600으로 나눈 정수)"""
     return int(time.time() / CANDLE_TF_SEC)
 
 
@@ -418,8 +428,8 @@ def _update_prev_snapshot(
 
 
 def main() -> None:
-    logger.info("🚀 SMRA Bot v6.3.5 시작 (Hedge Mode + One-way 호환)")
-    logger.info(f"120개 전략 (BTC 40 + ETH 40 + XRP 40) | Hedge Mode | Score 순위 충돌 해소")
+    logger.info("🚀 SMRA Bot v7.0 시작 (1h/4h 전용 + Hedge Mode)")
+    logger.info(f"60개 전략 (BTC 20 + ETH 20 + XRP 20) | 1h/4h만 | Hedge Mode | Score 순위 충돌 해소")
 
     # [v6.3.3] 헤지 모드 전환 시도 — 실패해도 봇 계속 동작
     ensure_hedge_mode()
