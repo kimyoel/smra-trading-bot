@@ -1,5 +1,16 @@
 """
-main.py — SMRA Bot 메인 루프 (v7.0 — 5m/15m 제거, 1h/4h 전용)
+main.py — SMRA Bot 메인 루프 (v7.1 — 강제청산 버그 수정 + 단방향 매매 전환)
+
+v7.1:
+  [CRITICAL FIX] max_hold_bars 강제청산 시 전부 안 되는 버그 수정
+    → 원인: get_position_age_bars()가 매 포지션마다 get_open_positions() API 재호출
+      → API 오류/타임아웃/레이트리밋 시 age=0.0 반환 → 강제청산 누락
+    → 수정: pos_info["entry_time"] 직접 사용 (불필요 API 호출 제거)
+    → 추가: 개별 포지션 try/except로 1개 실패해도 나머지 계속 처리
+  [BREAKING] 단방향 매매 전환 — 동일 심볼 양방향(LONG+SHORT) 동시 진입 금지
+    → signal_arbiter: 충돌 해소 키 (symbol, direction) → (symbol) 변경
+    → 동일 심볼에 하나의 방향만 허용 (기존 포지션 반대방향 진입 차단)
+    → 이유: 양방향 동시 진입은 엣지 희석, BOTH 전략 OOS 부진 (TASK.md §3)
 
 v7.0:
   [BREAKING] 5분봉 + 15분봉 전략 전면 제거
@@ -92,7 +103,7 @@ from core.data_manager import get_balance, clear_cache, ensure_hedge_mode, try_s
 from core.signal_generator import generate_all_signals
 from core.signal_arbiter import arbitrate
 from core.position_manager import (
-    get_open_positions, get_position_age_bars, record_position_timeframe,
+    get_open_positions, record_position_timeframe,
     make_pos_key, parse_pos_key,
 )
 from core.order_manager import execute_order, cancel_all_open_orders, close_position_market, update_atr_tp_sl, fetch_realized_pnl
@@ -227,39 +238,57 @@ def run_loop() -> None:
             _notified_entries.discard(close_key)
             logger.info(f"[LOOP] {prev_key} 청산 감지 (TP/SL) → 텔레그램 알림 (PnL={pnl:+.4f})")
 
-    # ── 4. max_hold_bars 초과 포지션 강제 청산 (v6.3: pos_key) ─
+    # ── 4. max_hold_bars 초과 포지션 강제 청산 (v7.1: 개별 예외 보호 + 직접 age 계산) ─
+    # [v7.1 FIX] 기존 get_position_age_bars()는 매 포지션마다 get_open_positions() API 재호출
+    #   → API 오류/타임아웃 시 age=0.0 반환 → 강제청산 누락 (청산이 전부 안 되는 버그)
+    #   → pos_info["entry_time"]을 직접 사용하여 API 의존 제거
+    #   → 개별 포지션을 try/except로 감싸 1개 실패가 나머지를 차단하지 않도록 보호
     for pos_key, pos_info in list(open_positions.items()):
-        symbol, direction = parse_pos_key(pos_key)
-        tf            = pos_info.get("timeframe", "1h")
-        strategy_id   = pos_info.get("strategy_id", "UNKNOWN")
-        bar_hours     = TF_BAR_HOURS.get(tf, 1.0)
-        age_h         = get_position_age_bars(pos_key)
+        try:
+            symbol, direction = parse_pos_key(pos_key)
+            tf            = pos_info.get("timeframe", "1h")
+            strategy_id   = pos_info.get("strategy_id", "UNKNOWN")
+            bar_hours     = TF_BAR_HOURS.get(tf, 1.0)
 
-        strat = STRATEGY_REGISTRY.get(strategy_id, {})
-        max_hold_bars = strat.get("max_hold_bars", 48)
-        max_hours     = max_hold_bars * bar_hours
+            # [v7.1] 직접 age 계산 — 불필요한 API 재호출 제거
+            entry_time = pos_info.get("entry_time", 0)
+            if entry_time and entry_time > 0:
+                age_h = (time.time() - entry_time) / 3600.0
+            else:
+                # entry_time 없으면 보수적으로 0 → 이번 루프 스킵 (다음 루프에서 재시도)
+                logger.warning(f"[LOOP] {pos_key} entry_time 없음 → 강제청산 판단 불가, 스킵")
+                continue
 
-        if age_h > max_hours:
-            logger.warning(
-                f"[LOOP] {pos_key} {age_h:.1f}h 초과 "
-                f"(기준: {max_hours:.1f}h = {tf} {max_hold_bars}봉) → 강제 청산"
+            strat = STRATEGY_REGISTRY.get(strategy_id, {})
+            max_hold_bars = strat.get("max_hold_bars", 48)
+            max_hours     = max_hold_bars * bar_hours
+
+            if age_h > max_hours:
+                logger.warning(
+                    f"[LOOP] {pos_key} {age_h:.1f}h 초과 "
+                    f"(기준: {max_hours:.1f}h = {tf} {max_hold_bars}봉) → 강제 청산"
+                )
+                notify_circuit_breaker(
+                    "POSITION_TIMEOUT",
+                    f"{pos_key} {age_h:.1f}h 초과 → {tf} {max_hold_bars}봉 기준 강제 청산 ({strategy_id})"
+                )
+                cancel_all_open_orders(symbol, pos_side=direction)
+                close_position_market(symbol, pos_side=direction)
+
+                force_pnl   = float(pos_info.get("unrealized_pnl", 0.0))
+                result_lbl  = "✅ 익절" if force_pnl > 0 else "❌ 손절"
+                notify_close(strategy_id, f"{symbol} [{direction.upper()}]",
+                             f"⏰ {max_hold_bars}봉 강제청산 ({result_lbl})", force_pnl, timeframe=tf)
+                force_close_key = f"{pos_key}:{strategy_id}"
+                _notified_closes.add(force_close_key)
+                # [v6.3.4] 강제청산 완료 → 진입 알림 기록 제거 (재진입 시 알림 정상 발송)
+                _notified_entries.discard(force_close_key)
+                _force_closed_this_loop.add(pos_key)
+        except Exception as force_close_err:
+            logger.error(
+                f"[LOOP] ❌ 강제청산 처리 중 예외 ({pos_key}): {force_close_err} "
+                f"→ 다음 포지션 계속 처리"
             )
-            notify_circuit_breaker(
-                "POSITION_TIMEOUT",
-                f"{pos_key} {age_h:.1f}h 초과 → {tf} {max_hold_bars}봉 기준 강제 청산 ({strategy_id})"
-            )
-            cancel_all_open_orders(symbol, pos_side=direction)
-            close_position_market(symbol, pos_side=direction)
-
-            force_pnl   = float(pos_info.get("unrealized_pnl", 0.0))
-            result_lbl  = "✅ 익절" if force_pnl > 0 else "❌ 손절"
-            notify_close(strategy_id, f"{symbol} [{direction.upper()}]",
-                         f"⏰ {max_hold_bars}봉 강제청산 ({result_lbl})", force_pnl, timeframe=tf)
-            force_close_key = f"{pos_key}:{strategy_id}"
-            _notified_closes.add(force_close_key)
-            # [v6.3.4] 강제청산 완료 → 진입 알림 기록 제거 (재진입 시 알림 정상 발송)
-            _notified_entries.discard(force_close_key)
-            _force_closed_this_loop.add(pos_key)
 
     # ── 4-1. ATR 전략 TP/SL 매 봉 갱신 ──────────────────────
     open_positions_after_close = get_open_positions()
@@ -299,11 +328,10 @@ def run_loop() -> None:
         _update_prev_snapshot(open_positions)
         return
 
-    # ── 7. Score 순 실행 (v6.3: executed_pos_keys 추적) ──────
+    # ── 7. Score 순 실행 (v7.1: 심볼 단위 중복 차단) ──────────
     order_placed = False
-    # [v6.3] (symbol, direction) 복합 키로 중복 진입 추적
-    #         동일 심볼이라도 반대 방향은 독립 허용
-    executed_pos_keys: set = set()
+    # [v7.1] 심볼 단위 중복 진입 추적 (양방향 동시 진입 금지)
+    executed_symbols: set = set()
 
     for top_sig in executable:
         strategy    = top_sig["strategy"]
@@ -315,11 +343,11 @@ def run_loop() -> None:
         direction   = top_sig.get("direction", "long")
         pos_key     = make_pos_key(symbol, direction)
 
-        # [v6.3] 동일 (심볼, 방향) 중복 진입 차단
-        if pos_key in executed_pos_keys:
+        # [v7.1] 동일 심볼 중복 진입 차단 (방향 무관 — 단방향 정책)
+        if symbol in executed_symbols:
             logger.warning(
-                f"[LOOP] ⚠️ 2중진입 차단: {strategy_id} | {pos_key} "
-                f"이번 루프에서 이미 execute_order 호출됨 → 스킵"
+                f"[LOOP] ⚠️ 2중진입 차단: {strategy_id} | {symbol} "
+                f"이번 루프에서 이미 execute_order 호출됨 → 스킵 (단방향 정책)"
             )
             continue
 
@@ -372,7 +400,7 @@ def run_loop() -> None:
             f"SL {sl:.4f} ({(sl/entry-1)*100:.2f}%)"
         )
 
-        executed_pos_keys.add(pos_key)   # 호출 즉시 등록
+        executed_symbols.add(symbol)   # 호출 즉시 등록 (단방향 정책)
         success = execute_order(top_sig)
 
         if success:
@@ -403,7 +431,7 @@ def run_loop() -> None:
             logger.info(f"[LOOP] ✅ 주문 완료: {strategy_id} [{dir_label}]")
             order_placed = True
         else:
-            logger.error(f"[LOOP] ❌ 주문 실패: {strategy_id} → {pos_key} 이번 루프 재시도 금지")
+            logger.error(f"[LOOP] ❌ 주문 실패: {strategy_id} → {symbol} [{dir_label}] 이번 루프 재시도 금지")
 
     if not order_placed:
         logger.info("[LOOP] 모든 신호 시도 완료 (주문 없음)")
@@ -428,8 +456,8 @@ def _update_prev_snapshot(
 
 
 def main() -> None:
-    logger.info("🚀 SMRA Bot v7.0 시작 (1h/4h 전용 + Hedge Mode)")
-    logger.info(f"60개 전략 (BTC 20 + ETH 20 + XRP 20) | 1h/4h만 | Hedge Mode | Score 순위 충돌 해소")
+    logger.info("🚀 SMRA Bot v7.1 시작 (1h/4h 전용 + 단방향 매매)")
+    logger.info(f"60개 전략 (BTC 20 + ETH 20 + XRP 20) | 1h/4h만 | 심볼당 단방향 | Score 순위 충돌 해소")
 
     # [v6.3.3] 헤지 모드 전환 시도 — 실패해도 봇 계속 동작
     ensure_hedge_mode()

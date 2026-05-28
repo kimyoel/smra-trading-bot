@@ -1,23 +1,24 @@
 """
-core/signal_arbiter.py — 필터링 + 타임프레임×Score 정렬 + 충돌 해소 (v7.0.1 Hedge Mode)
+core/signal_arbiter.py — 필터링 + 타임프레임×Score 정렬 + 충돌 해소 (v7.1 단방향 매매)
+
+[v7.1] 단방향 매매 전환 — 동일 심볼 양방향 동시 진입 금지
+  - 충돌 해소 키: (symbol, direction) → symbol 단독
+  - 동일 심볼에 1개 방향만 허용 (LONG 또는 SHORT 중 Score 최고 1개)
+  - 포지션 중복 필터: 해당 심볼에 어느 방향이든 포지션이 있으면 진입 차단
+  - 이유: 양방향 동시 진입은 BOTH 전략과 동일 → OOS -26.70% 부진 (TASK.md §3)
+  - 헤지 모드(인프라)는 유지하되, 동일 심볼 동시 양방향은 봇 레벨에서 차단
 
 [v7.0.1] 심볼당 30% 단순 자본배분
-  - 1h/4h 전용 운용 → 양방향 동시 진입 확률 극히 낮음
+  - 1h/4h 전용 운용
   - CAPITAL_ALLOCATION 키: 심볼 문자열 ("BTC/USDT" 등)
   - 심볼당 30% × 3개 = 90%, 여유 10%
-
-[v6.0] 헤지 모드 충돌 해소 전면 전환
-  - 동일 심볼에 LONG + SHORT 동시 진입 허용
-  - 충돌 해소 키: (symbol, direction) 복합 키
-  - 동일 심볼 + 동일 방향 복수 신호 → 가장 큰 TF의 최고 Score 1개만
-  - 동일 심볼 + 반대 방향은 독립 실행 (LONG 1 + SHORT 1)
-  - 포지션 중복 필터: open_positions 키가 "symbol:LONG"/"symbol:SHORT"
 
 [v5.3] 타임프레임 우선순위 기반 충돌 해소
   - 1차 기준: 큰 타임프레임 우선 (4h > 1h)
   - 2차 기준: 동일 타임프레임 내 WFA Score 내림차순
 
 변경사항:
+  v7.1: 단방향 매매 — 심볼 단위 충돌 해소 (양방향 동시 진입 금지)
   v7.0.1: 심볼당 30% 단순 자본배분 (1h/4h 전용 전환에 따른 단순화)
   v6.0.1: 방향별 15% 자본배분 (CAPITAL_ALLOCATION 키 변경)
   v6.0: Hedge Mode — (symbol, direction) 단위 충돌 해소
@@ -159,12 +160,20 @@ def arbitrate(signals: list, balance: float, open_positions: dict) -> list:
         tp_mult     = strategy.get("tp_mult", 0.010)
         sl_mult     = strategy.get("sl_mult", 0.005)
 
-        # ── 필터 1: 심볼+방향 포지션 중복 (v6.0 Hedge Mode) ────
-        # 동일 심볼이라도 반대 방향은 허용 (LONG + SHORT 독립)
+        # ── 필터 1: 심볼 포지션 중복 (v7.1 단방향 매매) ────────────
+        # [v7.1] 동일 심볼에 어느 방향이든 포지션이 있으면 진입 차단
+        # 양방향 동시 진입 금지 (BOTH 전략 OOS 부진 대응)
         direction = sig.get("direction", "long")
         pos_key  = make_pos_key(symbol, direction)
+        pos_key_opposite = make_pos_key(symbol, "short" if direction == "long" else "long")
         if pos_key in open_positions:
-            logger.info(f"[ARBITER] SKIP-POS | {strategy_id} — {pos_key} 포지션 보유 중")
+            logger.info(f"[ARBITER] SKIP-POS | {strategy_id} — {pos_key} 동일방향 포지션 보유 중")
+            continue
+        if pos_key_opposite in open_positions:
+            logger.info(
+                f"[ARBITER] SKIP-POS-OPPOSITE | {strategy_id} — "
+                f"{pos_key_opposite} 반대방향 포지션 보유 중 → 단방향 매매 정책으로 차단"
+            )
             continue
 
         # ── 필터 2: 최소 명목가치 (v7.0.1: 심볼당 30% 자본배분) ──
@@ -238,9 +247,9 @@ def arbitrate(signals: list, balance: float, open_positions: dict) -> list:
             "direction": direction,
         })
 
-    # ── [v6.0] 타임프레임 우선 + Score 기반 (symbol, direction) 충돌 해소 ──
-    # 헤지 모드: 동일 심볼이라도 LONG/SHORT 독립 허용
-    # 충돌 해소 키: (symbol, direction) — 같은 심볼+방향 복수 → 큰 TF 최고 Score 1개
+    # ── [v7.1] 타임프레임 우선 + Score 기반 심볼 단위 충돌 해소 ──────
+    # [v7.1 변경] 충돌 해소 키: symbol 단독 (양방향 동시 진입 금지)
+    #   동일 심볼에 LONG과 SHORT 동시 신호 → Score 최고 1개만 실행
     executable.sort(
         key=lambda x: (
             TF_PRIORITY.get(x["strategy"]["timeframe"], 0),
@@ -249,7 +258,7 @@ def arbitrate(signals: list, balance: float, open_positions: dict) -> list:
         reverse=True,
     )
 
-    seen_sym_dir: dict = {}  # {(symbol, direction): (strategy_id, tf)}
+    seen_symbols: dict = {}  # {symbol: (strategy_id, tf, direction)}
     deduplicated = []
 
     for sig in executable:
@@ -257,25 +266,24 @@ def arbitrate(signals: list, balance: float, open_positions: dict) -> list:
         strategy_id = sig["strategy"]["id"]
         score       = sig["score"]
         direction   = sig["direction"]
-
         tf          = sig["strategy"]["timeframe"]
-        conflict_key = (symbol, direction)
 
-        if conflict_key in seen_sym_dir:
-            winner_id, winner_tf = seen_sym_dir[conflict_key]
+        # [v7.1] 심볼 단위 충돌 해소 — 방향 무관하게 1개만
+        if symbol in seen_symbols:
+            winner_id, winner_tf, winner_dir = seen_symbols[symbol]
             logger.info(
-                f"[ARBITER] SKIP-TF-CONFLICT | {strategy_id} ({tf}, {direction.upper()}, Score {score:.2f}) — "
-                f"{symbol} [{direction.upper()}] 이미 {winner_id} ({winner_tf}) 선택됨"
+                f"[ARBITER] SKIP-SYMBOL-CONFLICT | {strategy_id} ({tf}, {direction.upper()}, Score {score:.2f}) — "
+                f"{symbol} 이미 {winner_id} ({winner_tf}, {winner_dir.upper()}) 선택됨 (단방향 정책)"
             )
             continue
 
-        seen_sym_dir[conflict_key] = (strategy_id, tf)
+        seen_symbols[symbol] = (strategy_id, tf, direction)
         deduplicated.append(sig)
 
     if deduplicated:
         logger.info(
             f"[ARBITER] 🏆 최종 실행 신호 {len(deduplicated)}개 "
-            f"(헤지 모드 — 심볼+방향별 충돌 해소 후):"
+            f"(단방향 매매 — 심볼별 충돌 해소 후):"
         )
         for i, s in enumerate(deduplicated):
             sid = s["strategy"]["id"]
