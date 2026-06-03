@@ -1,5 +1,21 @@
 """
-main.py — SMRA Bot 메인 루프 (v7.1 — 강제청산 버그 수정 + 단방향 매매 전환)
+main.py — SMRA Bot 메인 루프 (v7.2 — 거짓양성 청산 감지 근본 수정)
+
+v7.2:
+  [CRITICAL FIX] 거짓양성 청산 감지 근본 수정 — TP/SL 삭제 후 포지션 잔존 버그 제거
+    → 원인: get_open_positions() API 실패 시 {} 반환 → 모든 포지션이 "청산됨"으로 잘못 판단
+      → cancel_all_open_orders() 실행 → 실제 보유 포지션의 TP/SL만 파괴됨
+    → 근본 수정 (4-Layer Defense Architecture):
+      Layer 1: get_open_positions()가 API 실패 시 None 반환 (기존 {} → None)
+               → 호출자가 "API 에러"와 "포지션 없음"을 명확히 구분
+      Layer 2: 청산 감지 전 verify_position_closed() 2차 독립 API 확인
+               → 단일 API 응답에 의존하지 않고 cross-verification 수행
+               → 2회 재시도 + 타임아웃 → 실패 시 안전 기본값 (파괴 행위 금지)
+      Layer 3: 강제청산 순서 변경 — close → verify → cancel TP/SL
+               → 기존: cancel → close (TP/SL 먼저 삭제 → 청산 실패 시 무방어 상태)
+               → 수정: close → 성공 확인 → cancel (TP/SL은 청산 확인 후에만 삭제)
+      Layer 4: close_position_market() → bool 반환
+               → 호출자가 성공/실패 판단 후 후속 조치 결정 가능
 
 v7.1:
   [CRITICAL FIX] max_hold_bars 강제청산 시 전부 안 되는 버그 수정
@@ -104,7 +120,7 @@ from core.signal_generator import generate_all_signals
 from core.signal_arbiter import arbitrate
 from core.position_manager import (
     get_open_positions, record_position_timeframe,
-    make_pos_key, parse_pos_key,
+    make_pos_key, parse_pos_key, verify_position_closed,
 )
 from core.order_manager import execute_order, cancel_all_open_orders, close_position_market, update_atr_tp_sl, fetch_realized_pnl
 from core.risk_manager import (
@@ -170,15 +186,24 @@ def run_loop() -> None:
     balance_total, balance_free = get_balance()
     if balance_total <= 0:
         logger.warning("[LOOP] 잔고 0 또는 조회 실패 — 이번 루프 스킵")
-        _update_prev_snapshot(open_positions={})
         return
     logger.info(
         f"[LOOP] 잔고 | total=${balance_total:.2f} USDT | "
         f"free=${balance_free:.2f} USDT"
     )
 
-    # ── 3. 현재 포지션 조회 (v6.3: pos_key 기반) ────────────
+    # ── 3. 현재 포지션 조회 (v7.2: None 처리 — API 실패 시 파괴 행위 금지) ─
     open_positions = get_open_positions()
+
+    # [v7.2 Layer 1] API 실패 → None 반환 → 청산 감지/강제청산 전부 스킵
+    # 이전 스냅샷 유지 (업데이트 안 함) → 다음 루프에서 재시도
+    if open_positions is None:
+        logger.warning(
+            "[LOOP] ⚠️ 포지션 조회 API 실패 — 이번 루프 전체 스킵 "
+            "(거짓양성 청산 감지 방지, _prev_open_positions 유지)"
+        )
+        return
+
     pos_keys_list = list(open_positions.keys())
     logger.info(f"[LOOP] 보유 포지션: {pos_keys_list or '없음'}")
 
@@ -199,7 +224,13 @@ def run_loop() -> None:
                 f"(max_hold_bars 청산 대기)"
             )
 
-    # ── 3-1. [v6.3] 청산 감지 — pos_key 기반 비교 ────────────
+    # ── 3-1. [v7.2] 청산 감지 — 2차 검증 기반 안전한 감지 ────────
+    # [v7.2 Layer 2] 기존 로직의 문제:
+    #   prev_key not in open_positions → 즉시 cancel_all_open_orders()
+    #   → API 한 번 실패로 모든 포지션이 "사라진 것처럼" 보이면 전부 TP/SL 파괴
+    # 수정: "포지션이 없어졌다"는 판단 전 verify_position_closed()로 2차 독립 확인
+    #   → 2차 확인도 "청산됨"을 반환해야만 파괴적 행위(cancel) 수행
+    #   → 확인 실패(API 에러) 시 안전 기본값: 아무것도 안 함 (다음 루프 재시도)
     _force_closed_this_loop: set = set()
     for prev_key, prev_info in _prev_open_positions.items():
         if prev_key not in open_positions:
@@ -212,15 +243,24 @@ def run_loop() -> None:
 
             symbol, direction = parse_pos_key(prev_key)
 
-            # [v6.3.5] 잔여 TP/SL Algo Order 취소 (OCO 미사용 대응)
-            # TP 또는 SL 중 하나가 체결되어도 나머지가 바이낸스에 잔존함
-            # → 재진입 시 이전 잔여 주문이 의도치 않은 부분 청산 유발
-            # → 강제청산(214행)과 동일하게 cancel_all_open_orders 호출
+            # [v7.2 Layer 2] 2차 독립 검증 — 진짜 청산되었는지 확인
+            # verify_position_closed()는 별도 fetch_positions([symbol]) 호출
+            # API 에러 시 False 반환 → 파괴 행위 차단 (safe-by-default)
+            is_truly_closed = verify_position_closed(symbol, direction)
+            if not is_truly_closed:
+                logger.warning(
+                    f"[LOOP] ⚠️ {prev_key} — 1차 조회에서 사라졌으나 2차 검증 실패 "
+                    f"(포지션 아직 존재하거나 API 에러) → TP/SL 보존, 다음 루프 재시도"
+                )
+                continue
+
+            # ✅ 2차 검증 통과 — 포지션이 확실히 청산됨
+            # 이제 잔여 TP/SL 삭제 안전 (진짜 청산된 것 확인됨)
             try:
                 cancel_all_open_orders(symbol, pos_side=direction)
                 logger.info(
                     f"[LOOP] {prev_key} 잔여 TP/SL 취소 완료 "
-                    f"(TP/SL 청산 감지 → 반대쪽 Algo Order 정리)"
+                    f"(2차 검증 통과 → 반대쪽 Algo Order 정리)"
                 )
             except Exception as cancel_err:
                 logger.warning(
@@ -236,13 +276,17 @@ def run_loop() -> None:
             _notified_closes.add(close_key)
             # [v6.3.4] 청산 완료 → 진입 알림 기록 제거 (재진입 시 알림 정상 발송)
             _notified_entries.discard(close_key)
-            logger.info(f"[LOOP] {prev_key} 청산 감지 (TP/SL) → 텔레그램 알림 (PnL={pnl:+.4f})")
+            logger.info(f"[LOOP] {prev_key} 청산 확인 (2차 검증 통과, TP/SL) → 텔레그램 알림 (PnL={pnl:+.4f})")
 
-    # ── 4. max_hold_bars 초과 포지션 강제 청산 (v7.1: 개별 예외 보호 + 직접 age 계산) ─
+    # ── 4. max_hold_bars 초과 포지션 강제 청산 (v7.2: close → verify → cancel 순서) ─
     # [v7.1 FIX] 기존 get_position_age_bars()는 매 포지션마다 get_open_positions() API 재호출
     #   → API 오류/타임아웃 시 age=0.0 반환 → 강제청산 누락 (청산이 전부 안 되는 버그)
     #   → pos_info["entry_time"]을 직접 사용하여 API 의존 제거
     #   → 개별 포지션을 try/except로 감싸 1개 실패가 나머지를 차단하지 않도록 보호
+    # [v7.2 Layer 3] 강제청산 순서 변경:
+    #   기존: cancel_all_open_orders → close_position_market (TP/SL 먼저 삭제)
+    #   수정: close_position_market → 성공 시에만 cancel_all_open_orders
+    #   이유: 청산 실패 시 TP/SL이 남아있어야 포지션이 무방어 상태에 놓이지 않음
     for pos_key, pos_info in list(open_positions.items()):
         try:
             symbol, direction = parse_pos_key(pos_key)
@@ -272,8 +316,22 @@ def run_loop() -> None:
                     "POSITION_TIMEOUT",
                     f"{pos_key} {age_h:.1f}h 초과 → {tf} {max_hold_bars}봉 기준 강제 청산 ({strategy_id})"
                 )
-                cancel_all_open_orders(symbol, pos_side=direction)
-                close_position_market(symbol, pos_side=direction)
+
+                # [v7.2 Layer 3] 순서: close FIRST → cancel AFTER (성공 시에만)
+                # 이유: cancel 먼저 하면 close 실패 시 포지션이 TP/SL 없이 무방어 상태
+                close_success = close_position_market(symbol, pos_side=direction)
+
+                if close_success:
+                    # 청산 성공 → 이제 잔여 TP/SL 안전하게 삭제
+                    cancel_all_open_orders(symbol, pos_side=direction)
+                    logger.info(f"[LOOP] {pos_key} 강제청산 성공 → 잔여 TP/SL 삭제 완료")
+                else:
+                    # 청산 실패 → TP/SL 보존 (무방어 상태 방지)
+                    logger.error(
+                        f"[LOOP] ❌ {pos_key} 강제청산 실패 → TP/SL 유지 "
+                        f"(무방어 상태 방지, 다음 루프 재시도)"
+                    )
+                    continue  # 알림 발송 않고 다음 루프에서 재시도
 
                 force_pnl   = float(pos_info.get("unrealized_pnl", 0.0))
                 result_lbl  = "✅ 익절" if force_pnl > 0 else "❌ 손절"
@@ -292,6 +350,10 @@ def run_loop() -> None:
 
     # ── 4-1. ATR 전략 TP/SL 매 봉 갱신 ──────────────────────
     open_positions_after_close = get_open_positions()
+    if open_positions_after_close is None:
+        # API 실패 → ATR 갱신 스킵 (기존 TP/SL 유지가 안전)
+        logger.warning("[LOOP] ATR 갱신용 포지션 조회 실패 → 기존 TP/SL 유지")
+        open_positions_after_close = {}
     if is_hedge_mode():
         update_atr_tp_sl(open_positions_after_close)
 
@@ -456,7 +518,7 @@ def _update_prev_snapshot(
 
 
 def main() -> None:
-    logger.info("🚀 SMRA Bot v7.1 시작 (1h/4h 전용 + 단방향 매매)")
+    logger.info("🚀 SMRA Bot v7.2 시작 (1h/4h 전용 + 단방향 매매 + 4-Layer 안전 청산 감지)")
     logger.info(f"60개 전략 (BTC 20 + ETH 20 + XRP 20) | 1h/4h만 | 심볼당 단방향 | Score 순위 충돌 해소")
 
     # [v6.3.3] 헤지 모드 전환 시도 — 실패해도 봇 계속 동작

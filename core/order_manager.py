@@ -497,13 +497,18 @@ def cancel_all_open_orders(symbol: str, pos_side: str = "") -> None:
             logger.warning(f"[ORDER] Algo 주문 조회/취소 실패 {symbol}: {e}")
 
 
-def close_position_market(symbol: str, size: float = 0.0, pos_side: str = "long") -> None:
+def close_position_market(symbol: str, size: float = 0.0, pos_side: str = "long") -> bool:
     """
-    시장가 강제 청산 (v3.0 Hedge Mode: positionSide 명시).
+    시장가 강제 청산 (v3.2 Hedge Mode: positionSide 명시).
     [v3.1] One-way 모드 호환: is_hedge_mode() False이면 positionSide 생략.
+    [v3.2] 반환 타입 bool — 호출자가 청산 성공 여부를 확인 후 후속 조치 가능.
 
     [v3.0] 헤지 모드에서는 positionSide="LONG"/"SHORT" 지정 필수.
            동일 심볼에 양 방향 포지션이 있을 수 있으므로 정확한 방향만 청산.
+
+    반환:
+        True  = 청산 주문 성공적으로 전송됨
+        False = 청산 실패 (수량 0, API 오류 등)
     """
     hedge = is_hedge_mode()
     position_side = "LONG" if pos_side == "long" else "SHORT"
@@ -543,7 +548,7 @@ def close_position_market(symbol: str, size: float = 0.0, pos_side: str = "long"
     size = _round_amount(symbol, size)
     if size <= 0:
         logger.warning(f"[ORDER] {symbol} [{position_side}] 강제청산 수량 0 → 스킵")
-        return
+        return False
 
     try:
         params = {}
@@ -561,8 +566,10 @@ def close_position_market(symbol: str, size: float = 0.0, pos_side: str = "long"
         )
         mode_label = "Hedge" if hedge else "One-way"
         logger.info(f"[ORDER] {symbol} [{position_side}] 강제 청산 완료 ({mode_label}, size={size}, side={close_side})")
+        return True
     except Exception as e:
         logger.error(f"[ORDER] 강제 청산 실패 {symbol} [{position_side}]: {e}")
+        return False
 
 
 def update_atr_tp_sl(open_positions: dict) -> None:

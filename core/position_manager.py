@@ -1,5 +1,16 @@
 """
-core/position_manager.py — 헤지 모드 포지션 상태 추적 (v3.0)
+core/position_manager.py — 헤지 모드 포지션 상태 추적 (v3.1)
+
+[v3.1] 거짓양성 청산 감지 방지
+  - get_open_positions(): API 실패 시 None 반환 (기존 {} → None)
+    → 호출자가 "API 에러"와 "포지션 없음"을 명확히 구분 가능
+    → 기존 {} 반환은 "모든 포지션 청산됨"으로 오해 → TP/SL 파괴 유발
+  - verify_position_closed(symbol, direction): 청산 2차 독립 검증
+    → 별도 fetch_positions([symbol]) 호출로 cross-verification
+    → API 에러 시 False 반환 (safe-by-default: 파괴 행위 차단)
+    → 2회 재시도 + 1초 대기
+  - has_position(): API 실패 시 True 반환 (보수적: 신규 진입 차단)
+  - get_position_age_hours(): API 실패 시 0.0 반환 (기존 동작 유지)
 
 [v3.0] 헤지 모드 전면 전환
   - 포지션 키 변경: symbol → "symbol:LONG" / "symbol:SHORT" 복합 키
@@ -11,6 +22,7 @@ core/position_manager.py — 헤지 모드 포지션 상태 추적 (v3.0)
   - get_position_age_hours(pos_key): 복합 키 기반 보유 시간 조회
 
 수정 히스토리:
+  v3.1: get_open_positions() None 반환, verify_position_closed() 추가
   v2.11: record_position_timeframe() strategy_id 추가
   v2.10: get_open_positions_live(), get_realtime_position_size(), get_open_algo_orders()
   v2.9 : state.json 영속화, 봇 자체 entry_time 기록
@@ -173,14 +185,19 @@ def get_open_algo_orders(symbol: str) -> list:
         return []
 
 
-def get_open_positions() -> dict:
+def get_open_positions() -> dict | None:
     """
-    현재 열린 포지션 조회 (v3.0: 헤지 모드 — positionSide별 독립 추적).
+    현재 열린 포지션 조회 (v3.1: 헤지 모드 — positionSide별 독립 추적).
 
     [v3.0] 반환 키: "symbol:LONG", "symbol:SHORT" (복합 키)
            동일 심볼에 LONG + SHORT 2개의 독립 포지션 가능
 
-    반환: {pos_key: {side, size, entry, unrealized_pnl, entry_time, timeframe, strategy_id, raw_symbol}}
+    [v3.1] API 오류 시 None 반환 (이전: {} → 거짓양성 청산 감지 유발)
+           호출자는 None일 때 반드시 청산 감지 스킵해야 함
+
+    반환:
+        성공: {pos_key: {side, size, entry, unrealized_pnl, entry_time, timeframe, strategy_id, raw_symbol}}
+        실패: None (API 오류 — 청산 감지 수행 불가)
     """
     try:
         positions = exchange.fetch_positions()
@@ -221,7 +238,55 @@ def get_open_positions() -> dict:
 
     except Exception as e:
         logger.error(f"[POSITION] 포지션 조회 실패: {e}")
-        return {}
+        return None
+
+
+def verify_position_closed(symbol: str, direction: str) -> bool:
+    """
+    [v3.1] 특정 포지션이 실제로 청산되었는지 독립 API 호출로 확인.
+
+    거짓양성 청산 감지 방지를 위한 2차 검증 메서드.
+    get_open_positions() 조회와 별도로 해당 심볼만 집중 조회.
+
+    반환:
+        True  = 포지션이 확실히 없음 (청산 확인)
+        False = 포지션이 아직 있거나 API 조회 실패 (안전 기본값 = 파괴 행위 금지)
+    """
+    import time as _time
+    max_retries = 2
+    for attempt in range(max_retries):
+        try:
+            positions = exchange.fetch_positions([symbol])
+            for pos in positions:
+                contracts = float(pos.get("contracts", 0) or 0)
+                if contracts > 0:
+                    pos_side = (pos.get("side", "long") or "long").lower()
+                    if pos_side == direction.lower():
+                        # 포지션이 여전히 존재 → 청산 아님
+                        logger.info(
+                            f"[POSITION] 청산 검증 실패: {symbol} [{direction.upper()}] "
+                            f"여전히 보유 중 (size={contracts}) — 거짓양성 감지 차단"
+                        )
+                        return False
+            # 모든 포지션 확인했으나 해당 방향 없음 → 진짜 청산됨
+            logger.info(
+                f"[POSITION] 청산 검증 성공: {symbol} [{direction.upper()}] 확인됨 (시도 {attempt+1})"
+            )
+            return True
+        except Exception as e:
+            logger.warning(
+                f"[POSITION] 청산 검증 API 오류 (시도 {attempt+1}/{max_retries}): "
+                f"{symbol} [{direction.upper()}] — {e}"
+            )
+            if attempt < max_retries - 1:
+                _time.sleep(1)  # 재시도 전 1초 대기
+
+    # 모든 재시도 실패 → 안전 기본값: "청산 안 됨"으로 간주
+    logger.error(
+        f"[POSITION] 청산 검증 불가: {symbol} [{direction.upper()}] — "
+        f"API {max_retries}회 실패 → 안전 기본값 반환 (파괴 행위 차단)"
+    )
+    return False
 
 
 def has_position(symbol: str, direction: str = "") -> bool:
@@ -230,8 +295,13 @@ def has_position(symbol: str, direction: str = "") -> bool:
 
     direction="" → 해당 심볼의 어느 방향이든 포지션이 있으면 True
     direction="long"/"short" → 특정 방향만 체크
+
+    [v3.1] get_open_positions() 실패(None) 시 → True 반환 (보수적: 진입 차단)
     """
     positions = get_open_positions()
+    if positions is None:
+        # API 실패 → 보수적 응답: "포지션 있음" → 신규 진입 차단 (안전)
+        return True
     if direction:
         pos_key = make_pos_key(symbol, direction)
         return pos_key in positions
@@ -245,9 +315,10 @@ def get_position_age_hours(pos_key: str) -> float:
     """
     포지션 보유 시간 (시간 단위).
     [v3.0] pos_key = "symbol:LONG" / "symbol:SHORT"
+    [v3.1] API 실패(None) 시 0.0 반환 (기존 동작 유지)
     """
     positions = get_open_positions()
-    if pos_key not in positions:
+    if positions is None or pos_key not in positions:
         return 0.0
     entry_time = positions[pos_key].get("entry_time", 0)
     if not entry_time:
